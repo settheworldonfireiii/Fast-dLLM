@@ -190,7 +190,7 @@ def rotate_half(x):
 
 
 # Copied from transformers.models.llama.modeling_llama.apply_rotary_pos_emb
-def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, block_end_index: Optional[torch.Tensor] = None):
+def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, block_end_index: Optional[int] = None):
     """Applies Rotary Position Embedding to the query and key tensors.
 
     Args:
@@ -217,7 +217,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, blo
     if block_end_index is None:
         q_embed = (q * cos[:, :, key_len - query_len : key_len, :]) + (rotate_half(q) * sin[:, :, key_len - query_len : key_len, :])
     else:
-        q_embed = (q * cos[:, :, block_end_index.item() - query_len : block_end_index.item(), :]) + (rotate_half(q) * sin[:, :, block_end_index.item() - query_len : block_end_index.item(), :])
+        q_embed = (q * cos[:, :, block_end_index - query_len : block_end_index, :]) + (rotate_half(q) * sin[:, :, block_end_index - query_len : block_end_index, :])
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
 
@@ -377,6 +377,8 @@ class DreamSdpaAttention(DreamAttention):
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # will become mandatory in v4.46
         replace_position: Optional[torch.Tensor] = None,
         dual_cache: Optional[bool] = False,
+        block_start: Optional[int] = None,
+        block_end: Optional[int] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         if output_attentions:
             # TODO: Improve this warning with e.g. `model.config.attn_implementation = "manual"` once this is implemented.
@@ -402,10 +404,10 @@ class DreamSdpaAttention(DreamAttention):
         if past_key_value is not None:
             if dual_cache:
                 past_key, past_value = past_key_value
-                replace_indices = replace_position.nonzero(as_tuple=True)[1] 
-                past_key[:, replace_indices] = key_states
+                #replace_indices = replace_position.nonzero(as_tuple=True)[1] 
+                past_key[:, block_start:block_end] = key_states
                 key_states = past_key
-                past_value[:, replace_indices] = value_states
+                past_value[:, block_start:block_end] = value_states
                 value_states = past_value
             else:
                 past_key, past_value = past_key_value
@@ -430,7 +432,7 @@ class DreamSdpaAttention(DreamAttention):
             cos, sin = position_embeddings
         
         if dual_cache:
-            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, block_end_index=replace_indices.max()+1)
+            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, block_end_index=block_end)
         else:
             query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
@@ -500,6 +502,8 @@ class DreamDecoderLayer(nn.Module):
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # will become mandatory in v4.46
         dual_cache: Optional[bool] = False,
         replace_position: Optional[torch.Tensor] = None,
+        block_start: Optional[int] = None,
+        block_end: Optional[int] = None,
         **kwargs,
     ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
         """
@@ -540,6 +544,8 @@ class DreamDecoderLayer(nn.Module):
             position_embeddings=position_embeddings,
             dual_cache=dual_cache,
             replace_position=replace_position,
+            block_start = block_start,
+            block_end = block_end,
         )
         hidden_states = residual + hidden_states
 
@@ -680,6 +686,8 @@ class DreamBaseModel(DreamPreTrainedModel):
         cache_position: Optional[torch.LongTensor] = None,
         dual_cache: Optional[bool] = False,
         replace_position: Optional[torch.Tensor] = None,
+        block_start: Optional[int] = None,
+        block_end: Optional[int] = None,
     ) -> Union[Tuple, BaseModelOutput]:
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
@@ -750,6 +758,8 @@ class DreamBaseModel(DreamPreTrainedModel):
                     position_embeddings,
                     dual_cache,
                     replace_position,
+                    block_start,
+                    block_end,
                 )
             else:
                 layer_outputs = decoder_layer(
@@ -763,6 +773,8 @@ class DreamBaseModel(DreamPreTrainedModel):
                     position_embeddings=position_embeddings,
                     dual_cache=dual_cache,
                     replace_position=replace_position,
+                    block_start=block_start,
+                    block_end=block_end,
                 )
 
             hidden_states = layer_outputs[0]
@@ -839,6 +851,8 @@ class DreamModel(DreamGenerationMixin, DreamPreTrainedModel):
         num_logits_to_keep: int = 0,
         dual_cache: Optional[bool] = False,
         replace_position: Optional[torch.Tensor] = None,
+        block_start: Optional[int] = None,
+        block_end: Optional[int] =  None,
         **loss_kwargs,
     ) -> Union[Tuple, MaskedLMOutput]:
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
@@ -861,6 +875,8 @@ class DreamModel(DreamGenerationMixin, DreamPreTrainedModel):
             cache_position=cache_position,
             dual_cache=dual_cache,
             replace_position=replace_position,
+            block_start = block_start,
+            block_end = block_end,
         )
         hidden_states = outputs[0]
         # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
