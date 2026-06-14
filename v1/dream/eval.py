@@ -239,6 +239,13 @@ class Dream(LM):
         if os.getenv("MARLIN_QKV") == "1":
             from model.modeling_dream import quantize_marlin
             quantize_marlin(self.model)
+            if os.getenv("COMPILE") == "1":
+                import torch._dynamo
+                torch._dynamo.config.cache_size_limit = 64
+                torch._dynamo.config.automatic_dynamic_shapes = False
+                torch._dynamo.config.assume_static_by_default = True
+                torch.set_float32_matmul_precision("high")
+                self.model.model = torch.compile(self.model.model, dynamic=False)
         self.model.diffusion_generate = types.MethodType(DreamGenerationMixin.diffusion_generate, self.model)
         self.model._sample = types.MethodType(DreamGenerationMixin._sample, self.model)
 
@@ -299,7 +306,15 @@ class Dream(LM):
             if self.add_bos_token:
                 prompts = [self.tokenizer.bos_token + p for p in prompts]
         # tokenize
-        prompt_ids = self.tokenizer(prompts, return_tensors="pt", padding=True, padding_side="left").input_ids
+
+        pad_len = os.getenv("PAD_LEN")
+        if pad_len is None and os.getenv("COMPILE") == "1":
+            pad_len = "1536"                                   
+        if pad_len is not None:
+            self.tokenizer.truncation_side = "left"         
+            prompt_ids = self.tokenizer(prompts, return_tensors="pt", padding="max_length",max_length=int(pad_len), truncation=True,padding_side="left").input_ids
+        else:
+            prompt_ids = self.tokenizer(prompts, return_tensors="pt", padding=True, padding_side="left").input_ids
         if len(prompt_ids) > self.max_length-self.max_new_tokens:
             eval_logger.warning(f"Prompt length {len(prompt_ids)} is larger than {self.max_length-self.max_new_tokens}, cutoff on the left side")
             prompt_ids = prompt_ids[-(self.max_length-self.max_new_tokens):]
@@ -347,6 +362,12 @@ class Dream(LM):
             from model.generation_utils import DreamGenerationMixin
             self.model.diffusion_generate = types.MethodType(DreamGenerationMixin.diffusion_generate, self.model)
             self.model._sample = types.MethodType(DreamGenerationMixin._sample, self.model)
+        if os.getenv("COMPILE") == "1":
+            print("[compile] warming up (one-time graph build)...")
+            _t0 = time.time()
+            self._generate_batch(["What is 2 + 2? Answer:"])   
+            self.generated_token_num = 0                        
+            print(f"[compile] warmup done in {time.time()-_t0:.1f}s")
 
         processed_count = 0
         if self.save_dir is not None:

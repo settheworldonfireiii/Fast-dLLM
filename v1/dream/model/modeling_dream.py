@@ -62,8 +62,29 @@ class _MarlinQKV(nn.Module):
         self.ml = ml
         self.register_buffer("bias", bias)
     def forward(self, x):
-        out = self.ml(x.half()).to(x.dtype) 
+        out = torch.ops.dream.marlin_mm(x.half(), self.ml.B, self.ml.s, self.ml.workspace, self.ml.n).to(x.dtype)
         return out if self.bias is None else out + self.bias.to(x.dtype)
+
+
+import torch.library
+
+
+@torch.library.custom_op("dream::marlin_mm", mutates_args=("workspace",))
+def marlin_mm(A: torch.Tensor, B: torch.Tensor, s: torch.Tensor,
+              workspace: torch.Tensor, n: int) -> torch.Tensor:
+    import marlin
+    A2 = A.reshape(-1, A.shape[-1])
+    C = torch.empty((A2.shape[0], n), dtype=A.dtype, device=A.device)
+    marlin.mul(A2, B, C, s, workspace)          
+    return C.reshape(A.shape[:-1] + (n,))
+
+
+
+@marlin_mm.register_fake
+def _(A, B, s, workspace, n):                       
+    return A.new_empty(A.shape[:-1] + (n,))
+
+
 
 
 
