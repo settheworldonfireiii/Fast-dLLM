@@ -510,7 +510,7 @@ class DreamGenerationMixin:
                     x_[mask_index] = x0.clone()
                     full_confidence[mask_index] = confidence
                     full_confidence[:, block_length:] = -torch.inf
-                    
+                    """ 
                     current_transfer_tokens = (x[:, current_block_start:current_block_end] == mask_token_id).sum()
                     
                     selected_confidence, select_index = torch.topk(full_confidence, current_transfer_tokens)
@@ -521,6 +521,11 @@ class DreamGenerationMixin:
                     for k in range(1, current_transfer_tokens):
                         if selected_confidence[0, k] < threshold:
                             transfer_index[0, select_index[0, k]] = False
+                    """
+                    transfer_index = (full_confidence >= threshold)
+                    top1 = full_confidence.argmax(dim=-1)
+                    keep = torch.isfinite(full_confidence).any(dim=-1) 
+                    transfer_index.scatter_(1, top1.unsqueeze(1), keep.unsqueeze(1))
                     if dual_cache:
                         x[:, current_block_start:current_block_end][transfer_index] = x_[transfer_index]
                     else:

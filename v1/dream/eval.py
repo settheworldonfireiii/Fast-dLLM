@@ -340,7 +340,7 @@ class Dream(LM):
         )
 
         # decode
-        self.generated_token_num += (generation_ids.sequences[0][prompt_ids.shape[1] :] != self.tokenizer.eos_token_id).sum().item()
+        self.generated_token_num += (generation_ids.sequences[:][prompt_ids.shape[1] :] != self.tokenizer.eos_token_id).sum().item()
         print(f"generated_token_num: {self.generated_token_num}")
         responses = [
             self.tokenizer.decode(g[len(p) :].tolist()).split(self.tokenizer.eos_token)[0]
@@ -364,8 +364,9 @@ class Dream(LM):
             self.model._sample = types.MethodType(DreamGenerationMixin._sample, self.model)
         if os.getenv("COMPILE") == "1":
             print("[compile] warming up (one-time graph build)...")
+            bs = self.batch_size if isinstance(self.batch_size, int) else 8
             _t0 = time.time()
-            self._generate_batch(["What is 2 + 2? Answer:"])   
+            self._generate_batch(["What is 2 + 2? Answer:"]*bs)   
             self.generated_token_num = 0                        
             print(f"[compile] warmup done in {time.time()-_t0:.1f}s")
 
