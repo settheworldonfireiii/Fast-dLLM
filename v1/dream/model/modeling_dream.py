@@ -57,13 +57,17 @@ _CONFIG_FOR_DOC = "DreamConfig"
 
 
 class _MarlinQKV(nn.Module):
-    def __init__(self, ml, bias):
+    def __init__(self, ml, bias, out_dtype=torch.bfloat16):
         super().__init__()
         self.ml = ml
+        self.out_dtype = out_dtype
         self.register_buffer("bias", bias)
     def forward(self, x):
-        out = torch.ops.dream.marlin_mm(x.half(), self.ml.B, self.ml.s, self.ml.workspace, self.ml.n).to(x.dtype)
-        return out if self.bias is None else out + self.bias.to(x.dtype)
+        xh = x if x.dtype == torch.float16 else x.half()
+
+        out = torch.ops.dream.marlin_mm(xh, self.ml.B, self.ml.s, self.ml.workspace, self.ml.n)
+        out = out.to(self.out_dtype)
+        return out if self.bias is None else out + self.bias.to(self.out_dtype)
 
 
 import torch.library
@@ -564,6 +568,7 @@ class DreamDecoderLayer(nn.Module):
         self.mlp = DreamMLP(config)
         self.input_layernorm = DreamRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = DreamRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.use_fused_norm = os.getenv("FUSE_NORM") == "1"
 
     def forward(
         self,
@@ -602,33 +607,56 @@ class DreamDecoderLayer(nn.Module):
                 Arbitrary kwargs to be ignored, used for FSDP and other methods that injects code
                 into the model
         """
+        if self.use_fused_norm:
+            from .fused_kernels import rmsnorm_cast, add_rmsnorm_cast
+            eps = self.input_layernorm.variance_epsilon
+            residual = hidden_states
+            normed = rmsnorm_cast(hidden_states, self.input_layernorm.weight, eps) 
+            hidden_states, self_attn_weights, present_key_value = self.self_attn(
+                hidden_states=normed,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_value=past_key_value,
+                output_attentions=output_attentions,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                position_embeddings=position_embeddings,
+                dual_cache=dual_cache,
+                replace_position=replace_position,
+                block_start=block_start,
+                block_end=block_end)
+            residual, normed = add_rmsnorm_cast(residual, hidden_states, self.post_attention_layernorm.weight, eps)
+            hidden_states = self.mlp(normed)
+            hidden_states = residual + hidden_states
 
-        residual = hidden_states
 
-        hidden_states = self.input_layernorm(hidden_states)
+        else:
+            residual = hidden_states
 
-        # Self Attention
-        hidden_states, self_attn_weights, present_key_value = self.self_attn(
-            hidden_states=hidden_states,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_value=past_key_value,
-            output_attentions=output_attentions,
-            use_cache=use_cache,
-            cache_position=cache_position,
-            position_embeddings=position_embeddings,
-            dual_cache=dual_cache,
-            replace_position=replace_position,
-            block_start = block_start,
-            block_end = block_end,
-        )
-        hidden_states = residual + hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
 
-        # Fully Connected
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = residual + hidden_states
+            # Self Attention
+            hidden_states, self_attn_weights, present_key_value = self.self_attn(
+                hidden_states=hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_value=past_key_value,
+                output_attentions=output_attentions,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                position_embeddings=position_embeddings,
+                dual_cache=dual_cache,
+                replace_position=replace_position,
+                block_start = block_start,
+                block_end = block_end,
+            )
+            hidden_states = residual + hidden_states
+
+            # Fully Connected
+            residual = hidden_states
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = self.mlp(hidden_states)
+            hidden_states = residual + hidden_states
 
         outputs = (hidden_states,)
 

@@ -340,7 +340,6 @@ class Dream(LM):
         )
 
         # decode
-        self.generated_token_num += (generation_ids.sequences[:][prompt_ids.shape[1] :] != self.tokenizer.eos_token_id).sum().item()
         print(f"generated_token_num: {self.generated_token_num}")
         responses = [
             self.tokenizer.decode(g[len(p) :].tolist()).split(self.tokenizer.eos_token)[0]
