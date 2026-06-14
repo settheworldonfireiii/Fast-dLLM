@@ -54,6 +54,46 @@ logger = logging.get_logger(__name__)
 _CHECKPOINT_FOR_DOC = "Dream-7B"
 _CONFIG_FOR_DOC = "DreamConfig"
 
+
+
+class _MarlinQKV(nn.Module):
+    def __init__(self, ml, bias):
+        super().__init__()
+        self.ml = ml
+        self.register_buffer("bias", bias)
+    def forward(self, x):
+        out = self.ml(x.half()).to(x.dtype) 
+        return out if self.bias is None else out + self.bias.to(x.dtype)
+
+
+
+def _pack_marlin(lin, groupsize, dev):
+    import marlin
+    maxq = 2 ** 4 - 1
+    
+    k, n = lin.in_features, lin.out_features
+    w = lin.weight.data.t().contiguous().float()
+    s = (w.reshape(k // groupsize, groupsize, n).abs().amax(1) * 2 / maxq)
+    ml = marlin.Layer(k, n, groupsize = groupsize)
+    ml.pack(lin.half().cpu(),s.t().cpu())
+    bias = lin.bias.data.clone().to(dev) if lin.bias is not None else None
+    return  _MarlinQKV(ml.to(dev), bias)
+
+
+
+def quantize_marlin(model, groupsize = 128, targets=("qkv_proj", "o_proj", "gate_proj", "up_proj", "down_proj")):
+    import torch.nn as nn
+    dev = next(model.parameters()).device
+    for layer in model.model.layers:
+        for parent in (layer.self_attn, layer.mlp):
+            for name in targets:
+                lin = getattr(parent, name, None)
+                if isinstance(lin, nn.Linear):
+                    setattr(parent, name, _pack_marlin(lin, groupsize, dev))
+    
+
+
+
 class BaseModelOutputWithPast(BaseModelOutput):
     def __init__(self, last_hidden_state: torch.FloatTensor, hidden_states: Optional[Tuple[torch.FloatTensor]] = None, attentions: Optional[Tuple[torch.FloatTensor]] = None, past_key_values: Optional[Tuple[torch.FloatTensor]] = None):
         super().__init__(last_hidden_state, hidden_states, attentions)

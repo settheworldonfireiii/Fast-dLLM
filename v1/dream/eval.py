@@ -236,6 +236,9 @@ class Dream(LM):
             )
             .eval()
         ).to(self.device)
+        if os.getenv("MARLIN_QKV") == "1":
+            from model.modeling_dream import quantize_marlin
+            quantize_marlin(self.model)
         self.model.diffusion_generate = types.MethodType(DreamGenerationMixin.diffusion_generate, self.model)
         self.model._sample = types.MethodType(DreamGenerationMixin._sample, self.model)
 
