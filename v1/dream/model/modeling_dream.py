@@ -285,9 +285,14 @@ class DreamAttention(nn.Module):
         self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=True)
         self.k_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=True)
         self.v_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=True)
+        # we fuse QKV projection to remove one redundant reading from HBM per generation
+        self.qkv_proj = nn.Linear(self.hidden_size, (self.num_heads + 2 * self.num_key_value_heads) * self.head_dim, bias = True)
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_key_value_heads * self.head_dim
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=False)
 
         self.rotary_emb = DreamRotaryEmbedding(config=self.config)
+        self.use_qkvfuse = (os.getenv("FUSE_QKV") == "1")
 
     def forward(
         self,
@@ -355,6 +360,12 @@ class DreamAttention(nn.Module):
             attn_weights = None
 
         return attn_output, attn_weights, past_key_value
+
+    @torch.no_grad()
+    def fuse(self):
+        self.qkv_proj.weight.copy_(torch.cat([self.q_proj.weight,self.k_proj.weight,self.v_proj.weight], dim=0))
+        self.qkv_proj.bias.copy_(torch.cat([self.q_proj.bias,self.k_proj.bias,self.v_proj.bias], dim=0))
+
     
 
 class DreamSdpaAttention(DreamAttention):
@@ -396,10 +407,13 @@ class DreamSdpaAttention(DreamAttention):
             )
 
         bsz, q_len, _ = hidden_states.size()
-
-        query_states = self.q_proj(hidden_states)
-        key_states = self.k_proj(hidden_states)
-        value_states = self.v_proj(hidden_states)
+        if self.use_qkvfuse:
+            qkv = self.qkv_proj(hidden_states);
+            query_states, key_states, value_states = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        else:
+            query_states = self.q_proj(hidden_states)
+            key_states = self.k_proj(hidden_states)
+            value_states = self.v_proj(hidden_states)
 
         if past_key_value is not None:
             if dual_cache:
@@ -639,6 +653,10 @@ class DreamPreTrainedModel(PreTrainedModel):
             _from_auto=from_auto_class,
             _from_pipeline=from_pipeline,
         )
+        base = getattr(_model, "model", _model)
+        if base.layers[0].self_attn.use_qkvfuse:
+            for layer in _model.model.layers:
+                layer.self_attn.fuse()
         return _model
 
 class DreamBaseModel(DreamPreTrainedModel):
